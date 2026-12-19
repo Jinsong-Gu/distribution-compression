@@ -10,7 +10,7 @@ import numpy as np
 from numba import njit
 
 from coordinates import Coordinates
-from distribution_compressor import JUMP_PROBABILITY, jump_threshold
+from distribution_compressor import JUMP_PROBABILITY, _zero_distribution, jump_threshold
 
 DEFAULT_RELATIVE_TOLERANCE: float = 1e-5
 
@@ -57,7 +57,7 @@ def _reference_expected_value_jit(xs, ys):
             area += abs(ys[j] * (xs[j + 1] - xs[j]))
         else:  # the interval contains the origin
             area += (1.0 - ys[j]) * xs[j + 1] + abs(ys[j] * (-xs[j]))
-    return max(area, abs(xs[n - 1] - xs[0]) * 1e-12)
+    return area
 
 
 @njit(cache=True)
@@ -352,9 +352,16 @@ def compress_cdf(
 
 def _compress(xs: np.ndarray, ys: np.ndarray, x_accuracy: float | None, threshold: float = float("inf")) -> Coordinates:
     """Compress the steps (xs, ys) with distinct xs."""
+    # E_ref = E|X| is zero only if all values are 0 (trivial case): return the clean distribution, nothing to compress
+    if xs.size == 1 and xs[0] == 0.0:
+        return _zero_distribution()
     if xs.size <= 2:
         # nothing to compress
         return Coordinates(x=xs, y=ys)
+    e_ref = _reference_expected_value_jit(xs, ys)
+    if e_ref <= 0.0:
+        # not an empirical distribution (no probability mass before the end of the integration range): nothing to compress
+        return Coordinates(x=xs, y=ys)
     epsilon_max = x_accuracy if x_accuracy is not None else DEFAULT_RELATIVE_TOLERANCE
-    rx, ry = _compress_pwc_to_pwl_jit(xs, ys, _reference_expected_value_jit(xs, ys) * epsilon_max, threshold)
+    rx, ry = _compress_pwc_to_pwl_jit(xs, ys, e_ref * epsilon_max, threshold)
     return Coordinates(x=rx, y=ry)

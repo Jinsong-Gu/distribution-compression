@@ -11,8 +11,8 @@ import numpy as np
 import plotly.graph_objects as go
 
 from coordinates import Coordinates
-from distribution_compression_numba import compress_sample as compress_numba
-from distribution_compressor import _reference_expected_value, compress_sample as compress_python
+from distribution_compression_numba import compress_cdf as compress_cdf_numba, compress_sample as compress_numba
+from distribution_compressor import _reference_expected_value, compress_cdf as compress_cdf_python, compress_sample as compress_python
 
 COLORS = {"Python": "#9467bd", "Numba": "#e377c2"}
 
@@ -398,6 +398,60 @@ class TestOtherDistributions(TestCase):
         for name, n_points, relative_wasserstein, bound, mean_error in rows:
             print(f"{name:<{name_width}} | {n_points:>6} {relative_wasserstein:>11.3e} {bound:>11.3e} | {mean_error:>14.1e}")
         print(separator)
+
+
+class TestReferenceValue(TestCase):
+    """E_ref (Eq. 4 of the paper) is positive, unless the distribution is concentrated in a single point.
+
+    E_ref = E|X| is zero only if all values are 0. This trivial case is detected before the compression starts, and the
+    clean distribution with the two points (0, 0) and (0, 1) is returned.
+    """
+
+    def test_sample_of_zeros_gives_two_points(self):
+        for n in (1, 2, 1000):
+            for compress in (compress_python, compress_numba):
+                with self.subTest(n=n, compress=compress.__module__):
+                    result = compress(np.zeros(n), x_accuracy=1e-5)
+                    np.testing.assert_array_equal(result.x, [0.0, 0.0])
+                    np.testing.assert_array_equal(result.y, [0.0, 1.0])
+
+    def test_cdf_of_zeros_gives_two_points(self):
+        cdf = Coordinates(x=np.array([0.0, 0.0, 0.0]), y=np.array([0.2, 0.7, 1.0]))
+        for compress in (compress_cdf_python, compress_cdf_numba):
+            result = compress(cdf)
+            np.testing.assert_array_equal(result.x, [0.0, 0.0])
+            np.testing.assert_array_equal(result.y, [0.0, 1.0])
+
+    def test_constant_sample_at_another_value_is_not_changed(self):
+        """Only the case E_ref = 0 is handled: a distribution at another single value has nothing to compress."""
+        for value in (5.0, -3.0):
+            for compress in (compress_python, compress_numba):
+                with self.subTest(value=value, compress=compress.__module__):
+                    result = compress(np.full(1000, value), x_accuracy=1e-5)
+                    np.testing.assert_array_equal(result.x, [value])
+                    np.testing.assert_array_equal(result.y, [1.0])
+
+    def test_zero_reference_value_without_probability_mass_returns_the_input(self):
+        """A CDF without any mass before its last point has E_ref = 0 but is not concentrated at 0: nothing to compress."""
+        cdf = Coordinates(x=np.array([-3.0, -2.0, -1.0, -0.5]), y=np.array([0.0, 0.0, 0.0, 1.0]))
+        self.assertEqual(_reference_expected_value(cdf.x, cdf.y), 0.0)
+        for compress in (compress_cdf_python, compress_cdf_numba):
+            result = compress(cdf)
+            np.testing.assert_array_equal(result.x, cdf.x)
+            np.testing.assert_array_equal(result.y, cdf.y)
+
+    def test_reference_value_is_positive_for_samples_with_three_or_more_values(self):
+        rng = np.random.default_rng(0)
+        checked = 0
+        for _ in range(2000):
+            n = int(rng.integers(3, 60))
+            sample = np.sort(rng.choice(np.round(rng.normal(0.0, 3.0, size=int(rng.integers(3, 8))), 1), size=n))
+            distinct, counts = np.unique(sample, return_counts=True)
+            if distinct.size < 3:
+                continue
+            checked += 1
+            self.assertGreater(_reference_expected_value(distinct, np.cumsum(counts) / n), 0.0)
+        self.assertGreater(checked, 1000)
 
 
 class TestLargeSampleNumba(TestCase):

@@ -110,11 +110,23 @@ def _compress(
     # n is the number of input points, before the ties are collapsed
     threshold = jump_threshold(xs.size, jump_probability, jump_check)
     xs, ys = _collapse_ties(xs, ys)
+    # E_ref = E|X| is zero only if all values are 0 (trivial case): return the clean distribution, nothing to compress
+    if xs.size == 1 and xs[0] == 0.0:
+        return _zero_distribution()
     if xs.size <= 2:
         # nothing to compress
         return Coordinates(x=xs, y=ys)
+    e_ref = _reference_expected_value(xs, ys)
+    if e_ref <= 0.0:
+        # not an empirical distribution (no probability mass before the end of the integration range): nothing to compress
+        return Coordinates(x=xs, y=ys)
     epsilon_max = x_accuracy if x_accuracy is not None else DEFAULT_RELATIVE_TOLERANCE
-    return _compress_pwc_to_pwl(xs, ys, _reference_expected_value(xs, ys) * epsilon_max, threshold)
+    return _compress_pwc_to_pwl(xs, ys, e_ref * epsilon_max, threshold)
+
+
+def _zero_distribution() -> Coordinates:
+    """Clean representation of the trivial distribution concentrated at 0 (E_ref = 0): the points (0, 0) and (0, 1)."""
+    return Coordinates(x=np.array([0.0, 0.0]), y=np.array([0.0, 1.0]))
 
 
 def _collapse_ties(xs: np.array, ys: np.array) -> tuple[np.array, np.array]:
@@ -147,7 +159,7 @@ def _reference_expected_value(xs: np.array, ys: np.array) -> float:
         e_pos += float(np.sum(one_minus_y[mix_idx] * xs[mix_idx + 1]))
         e_neg += float(np.sum(np.abs(ys[mix_idx] * (-xs[mix_idx]))))
 
-    return max(e_pos + e_neg, abs(xs[-1] - xs[0]) * 1e-12)
+    return e_pos + e_neg
 
 
 def _convert(xs: list, ys: list, k: int, y_a: float):
