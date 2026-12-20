@@ -11,7 +11,11 @@ import numpy as np
 import plotly.graph_objects as go
 
 from coordinates import Coordinates
-from distribution_compression_numba import compress_cdf as compress_cdf_numba, compress_sample as compress_numba
+from distribution_compression_numba import (
+    _reference_expected_value_jit,
+    compress_cdf as compress_cdf_numba,
+    compress_sample as compress_numba,
+)
 from distribution_compressor import _reference_expected_value, compress_cdf as compress_cdf_python, compress_sample as compress_python
 
 COLORS = {"Python": "#9467bd", "Numba": "#e377c2"}
@@ -97,7 +101,7 @@ class TestCompressors(TestCase):
     # Target total Wasserstein distance of the compressed distribution, relative to E[X]
     TARGET_WASSERSTEIN = 4e-4
 
-    # Table 2 of the paper (linear column): (relative precision eps, number of points N, total Wasserstein distance W)
+    # Reference runs on a log-normal sample of an earlier version of the algorithm: (relative precision eps, number of points N, total Wasserstein distance W)
     TABLE2 = (
         (1e-1, 13, 2.33e-1),
         (1e-2, 31, 3.68e-2),
@@ -113,14 +117,15 @@ class TestCompressors(TestCase):
         """Convert a target total Wasserstein distance (relative to E[X]) to the per-section tolerance eps.
 
         The tolerance is checked per section, so the total Wasserstein distance W is only known after the compression.
-        It is estimated empirically from Table 2 of the paper:
+        It is estimated empirically from the reference runs (TABLE2):
           - W is proportional to the number of points N and to the tolerance: W = c * N * eps. The coefficient c is the
             geometric mean of W / (N * eps) over the rows with eps <= 1e-3 (c = 0.069);
           - N is proportional to 1 / sqrt(eps): N = a / sqrt(eps). The coefficient a is the geometric mean of
             N * sqrt(eps) over the rows with eps <= 1e-5, where the asymptotic behaviour is reached (a = 1.78).
         Hence W = c * a * sqrt(eps), and eps = (W / (c * a)) ** 2.
 
-        This is an estimate, not a guarantee. It reproduces Table 2 for the log-normal distribution of the paper.
+        This is a rough rule of thumb, not a guarantee and not part of the paper (Design choice 10 there: the relation between the overall error and the
+        tolerance depends on the regime). It only chooses a tolerance for this benchmark; the tests check the achieved distance.
         """
         c = np.exp(np.mean([np.log(w / (n * eps)) for eps, n, w in cls.TABLE2 if eps <= 1e-3]))
         a = np.exp(np.mean([np.log(n * np.sqrt(eps)) for eps, n, _ in cls.TABLE2 if eps <= 1e-5]))
@@ -268,7 +273,7 @@ class TestEpsilonSweep(TestCase):
 
     The distribution is the one of TestCompressors. The target eps is a total Wasserstein distance relative to E[X]; it is
     converted to the per-section tolerance with TestCompressors.accuracy_from_target_wasserstein (empirical conversion
-    based on Table 2 of the paper). W is the exact Wasserstein distance between the empirical and the compressed CDF,
+    rough rule of thumb based on reference runs). W is the exact Wasserstein distance between the empirical and the compressed CDF,
     shown relative to E[X].
     """
 
@@ -401,7 +406,7 @@ class TestOtherDistributions(TestCase):
 
 
 class TestReferenceValue(TestCase):
-    """E_ref (Eq. 4 of the paper) is positive, unless the distribution is concentrated in a single point.
+    """E_ref (Eq. 4 of the paper) is positive, unless the distribution is concentrated at the origin.
 
     E_ref = E|X| is zero only if all values are 0. This trivial case is detected before the compression starts, and the
     clean distribution with the two points (0, 0) and (0, 1) is returned.
@@ -422,23 +427,60 @@ class TestReferenceValue(TestCase):
             np.testing.assert_array_equal(result.x, [0.0, 0.0])
             np.testing.assert_array_equal(result.y, [0.0, 1.0])
 
-    def test_constant_sample_at_another_value_is_not_changed(self):
-        """Only the case E_ref = 0 is handled: a distribution at another single value has nothing to compress."""
+    def test_constant_sample_at_another_value(self):
+        """No special handling: a piecewise linear distribution has at least 2 points, a single value gives (v, 0), (v, 1)."""
         for value in (5.0, -3.0):
             for compress in (compress_python, compress_numba):
                 with self.subTest(value=value, compress=compress.__module__):
                     result = compress(np.full(1000, value), x_accuracy=1e-5)
-                    np.testing.assert_array_equal(result.x, [value])
-                    np.testing.assert_array_equal(result.y, [1.0])
+                    np.testing.assert_array_equal(result.x, [value, value])
+                    np.testing.assert_array_equal(result.y, [0.0, 1.0])
 
-    def test_zero_reference_value_without_probability_mass_returns_the_input(self):
-        """A CDF without any mass before its last point has E_ref = 0 but is not concentrated at 0: nothing to compress."""
+    def test_reference_value_of_one_and_two_points(self):
+        """E_ref is defined for every input: |x_0| for a single point, the area beyond the first point for two points."""
+        for value in (5.0, -3.0, 0.0):
+            for e_ref in (_reference_expected_value, _reference_expected_value_jit):
+                self.assertEqual(e_ref(np.array([value]), np.array([1.0])), abs(value))
+        for x, y, expected in (([1.0, 3.0], [0.4, 1.0], 1.2), ([-3.0, -1.0], [0.25, 1.0], 0.5), ([-2.0, 3.0], [0.5, 1.0], 1.0 + 0.5 * 3.0)):
+            for e_ref in (_reference_expected_value, _reference_expected_value_jit):
+                self.assertAlmostEqual(e_ref(np.array(x), np.array(y)), expected, places=12)
+
+    def test_samples_of_one_and_two_distinct_values_at_any_position(self):
+        """One or two distinct values (zero, positive or negative): exact piecewise linear distribution, at least 2 points."""
+        for values in ([0.0], [4.0], [-4.0], [1.0, 2.0], [-2.0, 3.0], [-5.0, -1.0], [0.0, 5.0], [-5.0, 0.0]):
+            sample = np.repeat(values, 3)
+            results = {}
+            for compress in (compress_python, compress_numba):
+                with self.subTest(values=values, compress=compress.__module__):
+                    result = compress(sample, x_accuracy=1e-5)
+                    results[compress.__module__] = result
+                    self.assertGreaterEqual(result.x.size, 2)
+                    _assert_valid_cdf(self, result)
+                    self.assertEqual(float(result.y[0]), 0.0)
+                    self.assertAlmostEqual(_mean(result), float(np.mean(sample)), places=12)
+                    self.assertEqual(float(result.x[0]), values[0])
+                    self.assertEqual(float(result.x[-1]), values[-1])
+            _assert_same_points(self, *results.values())
+
+    def test_two_steps_are_converted_exactly(self):
+        for compress in (compress_cdf_python, compress_cdf_numba):
+            with self.subTest(compress=compress.__module__):
+                result = compress(Coordinates(x=np.array([1.0, 3.0]), y=np.array([0.4, 1.0])))
+                np.testing.assert_array_equal(result.x, [1.0, 1.0, 3.0, 3.0])
+                np.testing.assert_array_equal(result.y, [0.0, 0.4, 0.4, 1.0])
+
+    def test_zero_reference_value_without_probability_mass(self):
+        """A CDF without any mass before its last point has E_ref = 0 (zero tolerance): all steps are converted exactly."""
         cdf = Coordinates(x=np.array([-3.0, -2.0, -1.0, -0.5]), y=np.array([0.0, 0.0, 0.0, 1.0]))
         self.assertEqual(_reference_expected_value(cdf.x, cdf.y), 0.0)
         for compress in (compress_cdf_python, compress_cdf_numba):
-            result = compress(cdf)
-            np.testing.assert_array_equal(result.x, cdf.x)
-            np.testing.assert_array_equal(result.y, cdf.y)
+            with self.subTest(compress=compress.__module__):
+                result = compress(cdf)
+                np.testing.assert_array_equal(np.unique(result.x), cdf.x)
+                np.testing.assert_array_equal(result.y[:-1], 0.0)
+                self.assertEqual(float(result.y[-1]), 1.0)
+                self.assertEqual(float(result.x[-1]), -0.5)
+                self.assertAlmostEqual(_mean(result), -0.5)
 
     def test_reference_value_is_positive_for_samples_with_three_or_more_values(self):
         rng = np.random.default_rng(0)
@@ -452,6 +494,186 @@ class TestReferenceValue(TestCase):
             checked += 1
             self.assertGreater(_reference_expected_value(distinct, np.cumsum(counts) / n), 0.0)
         self.assertGreater(checked, 1000)
+
+    def test_reference_value_is_symmetric_under_reflection(self):
+        """The tails are truncated symmetrically: E_ref of X and of -X agree (up to the discretization of the quantile), and
+        the numba version gives the same value as the Python version."""
+        rng = np.random.default_rng(1)
+        n = 100_000
+        samples = {
+            "log-normal": rng.lognormal(0.0, 1.0, n),
+            "Pareto": rng.pareto(1.5, n) + 1.0,
+            "normal": rng.normal(0.0, 1.0, n),
+            "mixture": np.where(rng.random(n) < 0.5, rng.normal(-3.0, 1.0, n), rng.normal(4.0, 1.5, n)),
+        }
+        ys = np.arange(1, n + 1) / n
+        for name, sample in samples.items():
+            with self.subTest(name=name):
+                values = []
+                for x in (np.sort(sample), np.sort(-sample)):
+                    e_python = _reference_expected_value(x, ys)
+                    self.assertAlmostEqual(_reference_expected_value_jit(x, ys), e_python, delta=1e-12 * e_python)
+                    values.append(e_python)
+                self.assertAlmostEqual(values[1] / values[0], 1.0, delta=1e-3)
+                # the truncation only removes tails: E_ref does not exceed E|X|
+                self.assertLessEqual(values[0], np.mean(np.abs(sample)) * (1 + 1e-9))
+
+
+class TestRepeatedPoints(TestCase):
+    """Input with repeated coordinates: the preprocessing (collapsing of ties, 'Full algorithm' of the paper) must make the
+    compressor work for them.
+
+    - repeated x, different y: a vertical step of the input CDF (an atom of the sample, several points at the same x);
+    - repeated y, different x: a horizontal plateau of the input CDF (a gap of the support without probability mass).
+
+    The reference for the quality is the empirical distribution which the input CDF describes. It is a sample of the x values,
+    repeated as often as the CDF increases at them (np.repeat(x, counts)), so that the exact Wasserstein distance applies.
+    """
+
+    EPSILON_MAX = 1e-3
+
+    COMPRESSORS = {
+        "Python": (compress_python, compress_cdf_python),
+        "Numba": (compress_numba, compress_cdf_numba),
+    }
+
+    @staticmethod
+    def _sample_with_atoms(n: int, atom_share: float, seed: int, n_atoms: int = 15) -> np.ndarray:
+        """Sorted log-normal sample in which the share atom_share of the points repeats n_atoms values (atoms)."""
+        rng = np.random.default_rng(seed)
+        atoms = rng.choice(np.round(rng.lognormal(0.0, 1.0, n_atoms), 2), n)
+        return np.sort(np.where(rng.random(n) < atom_share, atoms, rng.lognormal(0.0, 1.0, n)))
+
+    @staticmethod
+    def _cdf_from_counts(x: np.ndarray, counts: np.ndarray) -> tuple[Coordinates, np.ndarray]:
+        """CDF with the points x (possibly repeated) which increases by counts / sum(counts) at them, and its sample.
+
+        A zero count gives a point with the same y as its predecessor (a plateau); repeated x values with positive counts
+        give a vertical step with several points.
+        """
+        return Coordinates(x=x, y=np.cumsum(counts) / np.sum(counts)), np.repeat(x, counts)
+
+    def _check_result(self, sample: np.ndarray, result: Coordinates):
+        """The compressed CDF is valid, preserves the mean, and obeys the bound W <= N / 2 * eps_abs (Proposition 6)."""
+        _assert_valid_cdf(self, result)
+        self.assertTrue(np.all(np.isfinite(result.x)) and np.all(np.isfinite(result.y)))
+        self.assertGreaterEqual(float(result.y[0]), 0.0)
+        self.assertAlmostEqual(_mean(result), float(np.mean(sample)), delta=1e-9 * float(np.mean(np.abs(sample))))
+        distinct, counts = np.unique(sample, return_counts=True)
+        e_ref = _reference_expected_value(distinct, np.cumsum(counts) / sample.size)
+        wasserstein = _wasserstein_area_exact(sample, result.x, result.y)
+        self.assertLessEqual(wasserstein, result.x.size / 2 * self.EPSILON_MAX * e_ref)
+        self.assertLess(result.x.size, distinct.size)  # the points of the input are really compressed
+
+    def _check_cdf(self, cdf: Coordinates, sample: np.ndarray, **kwargs):
+        """Both implementations give the same valid compressed CDF for the input CDF."""
+        results = {name: compress_cdf(cdf, x_accuracy=self.EPSILON_MAX, **kwargs) for name, (_, compress_cdf) in self.COMPRESSORS.items()}
+        for name, result in results.items():
+            with self.subTest(compressor=name):
+                self._check_result(sample, result)
+        _assert_same_points(self, results["Python"], results["Numba"])
+
+    def test_sample_with_repeated_x_values(self):
+        for atom_share in (0.3, 0.9):
+            sample = self._sample_with_atoms(20_000, atom_share, seed=1)
+            self.assertLess(np.unique(sample).size, 0.8 * sample.size)
+            results = {}
+            for name, (compress_sample, _) in self.COMPRESSORS.items():
+                with self.subTest(compressor=name, atom_share=atom_share):
+                    results[name] = compress_sample(sample, x_accuracy=self.EPSILON_MAX)
+                    self._check_result(sample, results[name])
+            _assert_same_points(self, results["Python"], results["Numba"])
+
+    def test_sample_of_few_distinct_values(self):
+        """Few atoms with many repeated points each: three, five and ten distinct values."""
+        rng = np.random.default_rng(2)
+        for n_values in (3, 5, 10):
+            sample = np.sort(rng.choice(np.round(rng.lognormal(0.0, 1.0, n_values), 2) + np.arange(n_values), 5000))
+            distinct = np.unique(sample)
+            for name, (compress_sample, _) in self.COMPRESSORS.items():
+                with self.subTest(compressor=name, n_values=distinct.size):
+                    result = compress_sample(sample, x_accuracy=self.EPSILON_MAX)
+                    _assert_valid_cdf(self, result)
+                    self.assertAlmostEqual(_mean(result), float(np.mean(sample)), delta=1e-9 * float(np.mean(sample)))
+                    self.assertLessEqual(result.x.size, 2 * distinct.size)
+                    self.assertGreaterEqual(float(result.x[0]), distinct[0])
+                    self.assertLessEqual(float(result.x[-1]), distinct[-1])
+
+    def test_cdf_with_repeated_x_and_different_y_equals_the_collapsed_cdf(self):
+        """Points at the same x with increasing y are one step to the last y: the result is the same as for that step."""
+        x = np.array([1.0, 2.0, 2.0, 2.0, 3.0, 4.0, 4.0, 5.0, 6.0, 6.0, 7.0])
+        y = np.array([0.05, 0.1, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
+        collapsed = Coordinates(x=np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), y=np.array([0.05, 0.3, 0.4, 0.6, 0.7, 0.9, 1.0]))
+        for name, (_, compress_cdf) in self.COMPRESSORS.items():
+            with self.subTest(compressor=name):
+                with_ties = compress_cdf(Coordinates(x=x, y=y), x_accuracy=1e-1, jump_check=False)
+                _assert_valid_cdf(self, with_ties)
+                _assert_same_points(self, compress_cdf(collapsed, x_accuracy=1e-1, jump_check=False), with_ties)
+
+    def test_cdf_with_repeated_x_equals_the_collapsed_cdf_for_large_input(self):
+        """A CDF with all points of a sample at atoms is the same as the CDF of the distinct values."""
+        sample = self._sample_with_atoms(20_000, 0.5, seed=3)
+        distinct, counts = np.unique(sample, return_counts=True)
+        with_ties = Coordinates(x=sample, y=np.arange(1, sample.size + 1) / sample.size)
+        collapsed = Coordinates(x=distinct, y=np.cumsum(counts) / sample.size)
+        for name, (_, compress_cdf) in self.COMPRESSORS.items():
+            with self.subTest(compressor=name):
+                _assert_same_points(
+                    self,
+                    compress_cdf(collapsed, x_accuracy=self.EPSILON_MAX, jump_check=False),
+                    compress_cdf(with_ties, x_accuracy=self.EPSILON_MAX, jump_check=False),
+                )
+
+    def test_cdf_with_repeated_y_and_different_x(self):
+        """Plateaus: distinct x values with zero increase of the CDF, in the interior and at the two ends of the CDF."""
+        rng = np.random.default_rng(4)
+        x = np.sort(rng.lognormal(0.0, 1.0, 5000))
+        counts = rng.integers(1, 4, x.size)
+        counts[rng.random(x.size) < 0.4] = 0  # about 40% of the points are on a plateau
+        counts[100:140] = 0  # a long plateau (a gap of the support)
+        for label, leading, trailing in (("interior", 0, 0), ("leading", 25, 0), ("trailing", 0, 25), ("both ends", 25, 25)):
+            c = counts.copy()
+            c[:leading] = 0
+            if trailing:
+                c[-trailing:] = 0
+            cdf, sample = self._cdf_from_counts(x, c)
+            self.assertTrue(np.any(np.diff(cdf.y) == 0.0))
+            with self.subTest(plateaus=label):
+                self._check_cdf(cdf, sample)
+
+    def test_cdf_with_plateau_example(self):
+        x = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+        y = np.array([0.1, 0.1, 0.1, 0.5, 0.5, 0.8, 0.8, 1.0])
+        for name, (_, compress_cdf) in self.COMPRESSORS.items():
+            with self.subTest(compressor=name):
+                result = compress_cdf(Coordinates(x=x, y=y), x_accuracy=1e-1, jump_check=False)
+                _assert_valid_cdf(self, result)
+                sample = np.repeat(x, np.round(np.diff(np.concatenate([[0.0], y])) * 10).astype(int))
+                self.assertAlmostEqual(_mean(result), float(np.mean(sample)), places=9)
+
+    def test_cdf_with_repeated_x_and_repeated_y(self):
+        """Both at once: x values rounded to three decimals (repeated x with several points) and zero increases (plateaus)."""
+        rng = np.random.default_rng(5)
+        x = np.sort(np.round(rng.lognormal(0.0, 1.0, 20_000), 3))
+        counts = rng.integers(0, 3, x.size)
+        counts[0], counts[-1] = 1, 1
+        cdf, sample = self._cdf_from_counts(x, counts)
+        self.assertLess(np.unique(x).size, 0.5 * x.size)
+        self.assertTrue(np.any(np.diff(cdf.y) == 0.0))
+        self._check_cdf(cdf, sample)
+
+    def test_compound_sample_of_the_benchmark_has_repeated_points(self):
+        """The sample of the timing benchmark (Poisson frequency, deductible) has many points at 0 and is compressed correctly."""
+        sample = _generate_sample(200_000, 3.0, 10.0, 60.0)
+        n_zeros = int(np.sum(sample == 0.0))
+        self.assertGreater(n_zeros, 1000)
+        results = {}
+        for name, (compress_sample, _) in self.COMPRESSORS.items():
+            with self.subTest(compressor=name):
+                results[name] = compress_sample(sample, x_accuracy=self.EPSILON_MAX)
+                self._check_result(sample, results[name])
+                self.assertEqual(float(results[name].x[0]), 0.0)  # the atom at 0 is kept as the start of the CDF
+        _assert_same_points(self, results["Python"], results["Numba"])
 
 
 class TestLargeSampleNumba(TestCase):

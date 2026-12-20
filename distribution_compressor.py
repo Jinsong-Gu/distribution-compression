@@ -22,11 +22,15 @@ DEFAULT_RELATIVE_TOLERANCE: float = 1e-5
 # increase of the CDF per input point. A section never extends over a jump: it stops at the jump, whatever its error is,
 # and the next section starts at the jump. The factor is not a constant, it is computed from n such that a sample of n
 # points of a continuous distribution has a jump by chance with a probability below JUMP_PROBABILITY, see jump_threshold.
-# The check is on by default. It assumes equally weighted points and must be switched off (jump_check=False) for weighted
-# samples, e.g. from importance sampling, where heavy points are not jumps of the distribution.
+# The check is on by default. It compares the height of a step with the threshold and does not require equally weighted
+# points, so that it can also be used for weighted samples, e.g. from importance sampling. If the distribution is known to
+# be smooth, it can be switched off (jump_check=False).
 JUMP_PROBABILITY: float = 1e-9
 
 # gaps and validity checks are performed with this tolerance (rounding errors)
+# Quantile q at which the tails are truncated in the reference value E_ref (Eq. 4 and Design choice 3 of the paper): at 1 - q and q
+REFERENCE_QUANTILE: float = 0.999
+
 _TOL = 1e-12
 
 
@@ -44,8 +48,9 @@ def compress_sample(
         x_accuracy: relative error tolerance (default 1e-5). It is multiplied by the reference expected value E_ref to
             obtain the absolute tolerance of the local error.
         y_accuracy: unused, kept for interface compatibility.
-        jump_check: a section stops at a jump of the CDF (default). Switch it off for weighted samples (importance
-            sampling): the check assumes equally weighted points.
+        jump_check: a section stops at a jump of the CDF (default), see jump_threshold. A step which reaches the threshold
+            (about 30 times the average increase 1/n) is a jump. Switch the check off if the distribution is known to be
+            smooth.
         jump_probability: a jump is an increase of the CDF which a sample of this size from a continuous distribution
             has by chance with at most this probability (default 1e-9).
 
@@ -73,8 +78,8 @@ def compress_cdf(
         cdf_coordinates: the empirical CDF as (x, y) coordinate pairs.
         x_accuracy: relative error tolerance (default 1e-5).
         y_accuracy: unused, kept for interface compatibility.
-        jump_check, jump_probability: see compress_sample. For a weighted sample (y are cumulative weights) the check
-            must be switched off.
+        jump_check, jump_probability: see compress_sample. The check does not require equally weighted points: for a
+            weighted sample (y are cumulative weights) a step which reaches the threshold is a jump as well.
     """
     if cdf_coordinates.x.size == 0:
         return Coordinates(x=np.array([]), y=np.array([]))
@@ -85,9 +90,10 @@ def compress_cdf(
 def jump_threshold(n: int, probability: float = JUMP_PROBABILITY, enabled: bool = True) -> float:
     """Smallest increase of the CDF at a support point which is regarded as a jump of the distribution.
 
-    The increases of the CDF of n points sampled from a continuous distribution are the spacings of n uniform
-    variables, each has the distribution Beta(1, n): P(increase >= t) = (1 - t)^n. The probability that any of the n
-    increases reaches t is at most n * (1 - t)^n. This is set equal to the given probability:
+    A heuristic, not a statistical test. The probability masses between neighbouring points of n points sampled from a
+    continuous distribution are the spacings of n uniform variables, each has the distribution Beta(1, n):
+    P(mass >= t) = (1 - t)^n. The probability that any of the n masses reaches t is at most n * (1 - t)^n. This is set
+    equal to the given probability:
 
         t = 1 - (probability / n)^(1 / n),   which is  JUMP_FACTOR / n  with  JUMP_FACTOR ~ ln(n / probability)
 
@@ -113,13 +119,9 @@ def _compress(
     # E_ref = E|X| is zero only if all values are 0 (trivial case): return the clean distribution, nothing to compress
     if xs.size == 1 and xs[0] == 0.0:
         return _zero_distribution()
-    if xs.size <= 2:
-        # nothing to compress
-        return Coordinates(x=xs, y=ys)
+    # A zero reference value (a CDF without probability mass before its last point) gives a zero tolerance: no section is
+    # accepted, all steps are converted exactly. Inputs of 1 or 2 points have nothing to compress and are converted exactly.
     e_ref = _reference_expected_value(xs, ys)
-    if e_ref <= 0.0:
-        # not an empirical distribution (no probability mass before the end of the integration range): nothing to compress
-        return Coordinates(x=xs, y=ys)
     epsilon_max = x_accuracy if x_accuracy is not None else DEFAULT_RELATIVE_TOLERANCE
     return _compress_pwc_to_pwl(xs, ys, e_ref * epsilon_max, threshold)
 
@@ -138,26 +140,29 @@ def _collapse_ties(xs: np.array, ys: np.array) -> tuple[np.array, np.array]:
 def _reference_expected_value(xs: np.array, ys: np.array) -> float:
     """Reference value E_ref (Eq. 4 of the paper) which converts the relative into the absolute tolerance.
 
-    E_ref is the integral of g(x) from x_0 to x_q, with g(x) = F(x) for x < 0 and g(x) = 1 - F(x) for x >= 0, and
-    F(x_q) = 0.999. The negative and the positive axis are added as absolute values, not compensated. The integration
-    extends at least over the first interval.
+    E_ref is the integral of g(x) from x_(1-q) to x_q, with g(x) = F(x) for x < 0 and g(x) = 1 - F(x) for x >= 0, where
+    F(x_p) = p and q = REFERENCE_QUANTILE. The negative and the positive axis are added as absolute values, not
+    compensated. Both tails are truncated at the same quantiles, whatever the sign of the data. The integration extends
+    at least over one interval; for a single point E_ref = |x_0|.
     """
     n = xs.size
-    i_hi = max(1, min(n - 1, int(np.searchsorted(ys, 0.999, side="right"))))
+    if n == 1:
+        return abs(float(xs[0]))  # a single point: E_ref = E|X| = |x_0|
+    i_hi = max(1, min(n - 1, int(np.searchsorted(ys, REFERENCE_QUANTILE, side="right"))))
+    i_lo = min(int(np.searchsorted(ys, 1.0 - REFERENCE_QUANTILE, side="left")), i_hi - 1)
 
-    dx = np.diff(xs[: i_hi + 1])
-    one_minus_y = 1.0 - ys[:i_hi]
-    pos_mask = xs[:i_hi] >= 0
-    neg_mask = xs[1 : i_hi + 1] <= 0
+    left, right, y = xs[i_lo:i_hi], xs[i_lo + 1 : i_hi + 1], ys[i_lo:i_hi]
+    dx = right - left
+    pos_mask = left >= 0
+    neg_mask = right <= 0
     mixed = ~pos_mask & ~neg_mask  # the interval contains the origin
 
-    e_pos = float(np.sum(one_minus_y[pos_mask] * dx[pos_mask]))
-    e_neg = float(np.sum(np.abs(ys[:i_hi][neg_mask] * dx[neg_mask])))
+    e_pos = float(np.sum((1.0 - y[pos_mask]) * dx[pos_mask]))
+    e_neg = float(np.sum(np.abs(y[neg_mask] * dx[neg_mask])))
 
     if np.any(mixed):
-        mix_idx = np.where(mixed)[0]
-        e_pos += float(np.sum(one_minus_y[mix_idx] * xs[mix_idx + 1]))
-        e_neg += float(np.sum(np.abs(ys[mix_idx] * (-xs[mix_idx]))))
+        e_pos += float(np.sum((1.0 - y[mixed]) * right[mixed]))
+        e_neg += float(np.sum(np.abs(y[mixed] * (-left[mixed]))))
 
     return e_pos + e_neg
 
@@ -172,7 +177,7 @@ def _convert(xs: list, ys: list, k: int, y_a: float):
     x21, x32, x31 = x2 - x1, x3 - x2, x3 - x1
     y21, y32, y1a = y2 - y1, y3 - y2, y1 - y_a
 
-    # auxiliary segments (Design choice 6): the segment over [x2, x3] runs from y2 - d2 to y2 + d2
+    # auxiliary segments (Design choice 7): the segment over [x2, x3] runs from y2 - d2 to y2 + d2
     d2 = min(y21, y32) / 2
     d1 = min(y1a, y21 - d2)
     g1, g2 = y1a - d1, y21 - d1 - d2  # gaps at x1 and at x2, at most one of them is non-zero

@@ -10,7 +10,7 @@ import numpy as np
 from numba import njit
 
 from coordinates import Coordinates
-from distribution_compressor import JUMP_PROBABILITY, _zero_distribution, jump_threshold
+from distribution_compressor import JUMP_PROBABILITY, REFERENCE_QUANTILE, _zero_distribution, jump_threshold
 
 DEFAULT_RELATIVE_TOLERANCE: float = 1e-5
 
@@ -43,14 +43,18 @@ def _collapse_ties_jit(xs, ys):
 def _reference_expected_value_jit(xs, ys):
     """Reference value E_ref (Eq. 4 of the paper) which converts the relative into the absolute tolerance.
 
-    E_ref is the integral of g(x) from x_0 to x_q, with g(x) = F(x) for x < 0 and g(x) = 1 - F(x) for x >= 0, and
-    F(x_q) = 0.999. The negative and the positive axis are added as absolute values, not compensated. The integration
-    extends at least over the first interval.
+    E_ref is the integral of g(x) from x_(1-q) to x_q, with g(x) = F(x) for x < 0 and g(x) = 1 - F(x) for x >= 0, where
+    F(x_p) = p and q = REFERENCE_QUANTILE. The negative and the positive axis are added as absolute values, not
+    compensated. Both tails are truncated at the same quantiles, whatever the sign of the data. The integration extends
+    at least over one interval; for a single point E_ref = |x_0|.
     """
     n = xs.size
-    i_hi = max(1, min(n - 1, np.searchsorted(ys, 0.999, side="right")))
+    if n == 1:
+        return abs(xs[0])  # a single point: E_ref = E|X| = |x_0|
+    i_hi = max(1, min(n - 1, np.searchsorted(ys, REFERENCE_QUANTILE, side="right")))
+    i_lo = min(np.searchsorted(ys, 1.0 - REFERENCE_QUANTILE, side="left"), i_hi - 1)
     area = 0.0
-    for j in range(i_hi):
+    for j in range(i_lo, i_hi):
         if xs[j] >= 0.0:
             area += (1.0 - ys[j]) * (xs[j + 1] - xs[j])
         elif xs[j + 1] <= 0.0:
@@ -82,7 +86,7 @@ def _convert(xs, ys, k, y_a):
     x21, x32, x31 = x2 - x1, x3 - x2, x3 - x1
     y21, y32, y1a = y2 - y1, y3 - y2, y1 - y_a
 
-    # auxiliary segments (Design choice 6): the segment over [x2, x3] runs from y2 - d2 to y2 + d2
+    # auxiliary segments (Design choice 7): the segment over [x2, x3] runs from y2 - d2 to y2 + d2
     d2 = min(y21, y32) / 2.0
     d1 = min(y1a, y21 - d2)
     g1 = y1a - d1  # gap at x1
@@ -315,8 +319,9 @@ def compress_sample(
         x_accuracy: relative error tolerance (default 1e-5). It is multiplied by the reference expected value E_ref to
             obtain the absolute tolerance of the local error.
         y_accuracy: unused, kept for interface compatibility.
-        jump_check: a section stops at a jump of the CDF (default). Switch it off for weighted samples (importance
-            sampling): the check assumes equally weighted points.
+        jump_check: a section stops at a jump of the CDF (default), see jump_threshold. A step which reaches the threshold
+            (about 30 times the average increase 1/n) is a jump. Switch the check off if the distribution is known to be
+            smooth.
         jump_probability: a jump is an increase of the CDF which a sample of this size from a continuous distribution
             has by chance with at most this probability (default 1e-9).
     """
@@ -339,8 +344,8 @@ def compress_cdf(
         cdf_coordinates: the empirical CDF as (x, y) coordinate pairs.
         x_accuracy: relative error tolerance (default 1e-5).
         y_accuracy: unused, kept for interface compatibility.
-        jump_check, jump_probability: see compress_sample. For a weighted sample (y are cumulative weights) the check
-            must be switched off.
+        jump_check, jump_probability: see compress_sample. The check does not require equally weighted points: for a
+            weighted sample (y are cumulative weights) a step which reaches the threshold is a jump as well.
     """
     if cdf_coordinates.x.size == 0:
         return Coordinates(x=np.array([]), y=np.array([]))
@@ -355,13 +360,9 @@ def _compress(xs: np.ndarray, ys: np.ndarray, x_accuracy: float | None, threshol
     # E_ref = E|X| is zero only if all values are 0 (trivial case): return the clean distribution, nothing to compress
     if xs.size == 1 and xs[0] == 0.0:
         return _zero_distribution()
-    if xs.size <= 2:
-        # nothing to compress
-        return Coordinates(x=xs, y=ys)
+    # A zero reference value (a CDF without probability mass before its last point) gives a zero tolerance: no section is
+    # accepted, all steps are converted exactly. Inputs of 1 or 2 points have nothing to compress and are converted exactly.
     e_ref = _reference_expected_value_jit(xs, ys)
-    if e_ref <= 0.0:
-        # not an empirical distribution (no probability mass before the end of the integration range): nothing to compress
-        return Coordinates(x=xs, y=ys)
     epsilon_max = x_accuracy if x_accuracy is not None else DEFAULT_RELATIVE_TOLERANCE
     rx, ry = _compress_pwc_to_pwl_jit(xs, ys, e_ref * epsilon_max, threshold)
     return Coordinates(x=rx, y=ry)
