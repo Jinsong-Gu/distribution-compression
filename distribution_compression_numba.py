@@ -10,7 +10,7 @@ import numpy as np
 from numba import njit
 
 from coordinates import Coordinates
-from distribution_compressor import JUMP_PROBABILITY, REFERENCE_QUANTILE, _zero_distribution, jump_threshold
+from distribution_compressor import JUMP_PROBABILITY, REFERENCE_QUANTILE, _zero_distribution, jump_threshold, relative_tolerance
 
 DEFAULT_RELATIVE_TOLERANCE: float = 1e-5
 
@@ -307,8 +307,7 @@ def _compress_pwc_to_pwl_jit(xs, ys, epsilon_abs, jump_threshold):  # noqa: C901
 
 def compress_sample(
     sample: np.ndarray,
-    x_accuracy: float | None = None,
-    y_accuracy: float | None = None,
+    accuracy: float | None = None,
     jump_check: bool = True,
     jump_probability: float = JUMP_PROBABILITY,
 ) -> Coordinates:
@@ -316,9 +315,10 @@ def compress_sample(
 
     Arguments:
         sample: sorted array of sample values.
-        x_accuracy: relative error tolerance (default 1e-5). It is multiplied by the reference expected value E_ref to
-            obtain the absolute tolerance of the local error.
-        y_accuracy: unused, kept for interface compatibility.
+        accuracy: relative error tolerance eps_max (default 1e-5). It is multiplied by the reference expected value
+            E_ref to obtain the absolute tolerance of the local error. A value >= 1 is understood as the target number of
+            points N_target of the compressed distribution and is converted to eps_max = (TARGET_POINTS_COEFFICIENT /
+            N_target)^2; the number of points obtained is only approximately N_target (see TARGET_POINTS_COEFFICIENT).
         jump_check: a section stops at a jump of the CDF (default), see jump_threshold. A step which reaches the threshold
             (about 30 times the average increase 1/n) is a jump. Switch the check off if the distribution is known to be
             smooth.
@@ -328,13 +328,12 @@ def compress_sample(
     if sample.size == 0:
         return Coordinates(x=np.array([]), y=np.array([]))
     xs, ys = _collapse_ties_jit(np.ascontiguousarray(sample, dtype=np.float64), np.empty(0))
-    return _compress(xs, ys, x_accuracy, jump_threshold(sample.size, jump_probability, jump_check))
+    return _compress(xs, ys, accuracy, jump_threshold(sample.size, jump_probability, jump_check))
 
 
 def compress_cdf(
     cdf_coordinates: Coordinates,
-    x_accuracy: float | None = None,
-    y_accuracy: float | None = None,
+    accuracy: float | None = None,
     jump_check: bool = True,
     jump_probability: float = JUMP_PROBABILITY,
 ) -> Coordinates:
@@ -342,8 +341,7 @@ def compress_cdf(
 
     Arguments:
         cdf_coordinates: the empirical CDF as (x, y) coordinate pairs.
-        x_accuracy: relative error tolerance (default 1e-5).
-        y_accuracy: unused, kept for interface compatibility.
+        accuracy: relative error tolerance (default 1e-5), or the target number of points if >= 1, see compress_sample.
         jump_check, jump_probability: see compress_sample. The check does not require equally weighted points: for a
             weighted sample (y are cumulative weights) a step which reaches the threshold is a jump as well.
     """
@@ -352,10 +350,10 @@ def compress_cdf(
     xs, ys = _collapse_ties_jit(
         np.ascontiguousarray(cdf_coordinates.x, dtype=np.float64), np.ascontiguousarray(cdf_coordinates.y, dtype=np.float64)
     )
-    return _compress(xs, ys, x_accuracy, jump_threshold(cdf_coordinates.x.size, jump_probability, jump_check))
+    return _compress(xs, ys, accuracy, jump_threshold(cdf_coordinates.x.size, jump_probability, jump_check))
 
 
-def _compress(xs: np.ndarray, ys: np.ndarray, x_accuracy: float | None, threshold: float = float("inf")) -> Coordinates:
+def _compress(xs: np.ndarray, ys: np.ndarray, accuracy: float | None, threshold: float = float("inf")) -> Coordinates:
     """Compress the steps (xs, ys) with distinct xs."""
     # E_ref = E|X| is zero only if all values are 0 (trivial case): return the clean distribution, nothing to compress
     if xs.size == 1 and xs[0] == 0.0:
@@ -363,6 +361,6 @@ def _compress(xs: np.ndarray, ys: np.ndarray, x_accuracy: float | None, threshol
     # A zero reference value (a CDF without probability mass before its last point) gives a zero tolerance: no section is
     # accepted, all steps are converted exactly. Inputs of 1 or 2 points have nothing to compress and are converted exactly.
     e_ref = _reference_expected_value_jit(xs, ys)
-    epsilon_max = x_accuracy if x_accuracy is not None else DEFAULT_RELATIVE_TOLERANCE
+    epsilon_max = relative_tolerance(accuracy)
     rx, ry = _compress_pwc_to_pwl_jit(xs, ys, e_ref * epsilon_max, threshold)
     return Coordinates(x=rx, y=ry)

@@ -18,6 +18,14 @@ from coordinates import Coordinates
 
 DEFAULT_RELATIVE_TOLERANCE: float = 1e-5
 
+# An accuracy >= 1 is not a relative tolerance but a target number N_target of points of the compressed distribution.
+# For small tolerances the number of points follows N = TARGET_POINTS_COEFFICIENT / sqrt(eps_max) (Design choice 10 of the
+# paper); this is inverted to eps_max = (TARGET_POINTS_COEFFICIENT / N_target)^2. The coefficient is a least-squares fit for
+# samples of 1e6 points of four distributions (log-normal, Pareto, normal, mixture) and eps_max = 1e-1 ... 1e-8. The number of
+# points obtained is only approximately N_target: within about 25 % for N_target >= 1000, but it depends on the distribution
+# and is larger than N_target for small targets (about 2 times for N_target = 10).
+TARGET_POINTS_COEFFICIENT: float = 1.20
+
 # A step j (j > 0) of the distinct points is a jump if y_j - y_{j-1} >= JUMP_FACTOR * (1 / n), where 1 / n is the average
 # increase of the CDF per input point. A section never extends over a jump: it stops at the jump, whatever its error is,
 # and the next section starts at the jump. The factor is not a constant, it is computed from n such that a sample of n
@@ -36,8 +44,7 @@ _TOL = 1e-12
 
 def compress_sample(
     sample: np.array,
-    x_accuracy: float | None = None,
-    y_accuracy: float | None = None,
+    accuracy: float | None = None,
     jump_check: bool = True,
     jump_probability: float = JUMP_PROBABILITY,
 ) -> Coordinates:
@@ -45,9 +52,10 @@ def compress_sample(
 
     Arguments:
         sample: sorted array of sample values.
-        x_accuracy: relative error tolerance (default 1e-5). It is multiplied by the reference expected value E_ref to
-            obtain the absolute tolerance of the local error.
-        y_accuracy: unused, kept for interface compatibility.
+        accuracy: relative error tolerance eps_max (default 1e-5). It is multiplied by the reference expected value
+            E_ref to obtain the absolute tolerance of the local error. A value >= 1 is understood as the target number of
+            points N_target of the compressed distribution and is converted to eps_max = (TARGET_POINTS_COEFFICIENT /
+            N_target)^2; the number of points obtained is only approximately N_target (see TARGET_POINTS_COEFFICIENT).
         jump_check: a section stops at a jump of the CDF (default), see jump_threshold. A step which reaches the threshold
             (about 30 times the average increase 1/n) is a jump. Switch the check off if the distribution is known to be
             smooth.
@@ -62,13 +70,12 @@ def compress_sample(
     if n == 0:
         return Coordinates(x=np.array([]), y=np.array([]))
     ys = np.arange(1, n + 1, dtype=np.float64) / n
-    return _compress(np.asarray(sample, dtype=np.float64), ys, x_accuracy, jump_check, jump_probability)
+    return _compress(np.asarray(sample, dtype=np.float64), ys, accuracy, jump_check, jump_probability)
 
 
 def compress_cdf(
     cdf_coordinates: Coordinates,
-    x_accuracy: float | None = None,
-    y_accuracy: float | None = None,
+    accuracy: float | None = None,
     jump_check: bool = True,
     jump_probability: float = JUMP_PROBABILITY,
 ) -> Coordinates:
@@ -76,15 +83,14 @@ def compress_cdf(
 
     Arguments:
         cdf_coordinates: the empirical CDF as (x, y) coordinate pairs.
-        x_accuracy: relative error tolerance (default 1e-5).
-        y_accuracy: unused, kept for interface compatibility.
+        accuracy: relative error tolerance (default 1e-5), or the target number of points if >= 1, see compress_sample.
         jump_check, jump_probability: see compress_sample. The check does not require equally weighted points: for a
             weighted sample (y are cumulative weights) a step which reaches the threshold is a jump as well.
     """
     if cdf_coordinates.x.size == 0:
         return Coordinates(x=np.array([]), y=np.array([]))
     xs = np.asarray(cdf_coordinates.x, dtype=np.float64)
-    return _compress(xs, np.asarray(cdf_coordinates.y, dtype=np.float64), x_accuracy, jump_check, jump_probability)
+    return _compress(xs, np.asarray(cdf_coordinates.y, dtype=np.float64), accuracy, jump_check, jump_probability)
 
 
 def jump_threshold(n: int, probability: float = JUMP_PROBABILITY, enabled: bool = True) -> float:
@@ -106,10 +112,23 @@ def jump_threshold(n: int, probability: float = JUMP_PROBABILITY, enabled: bool 
     return -math.expm1(math.log(probability / n) / n)
 
 
+def relative_tolerance(accuracy: float | None) -> float:
+    """Relative tolerance eps_max for the argument accuracy of the compression functions.
+
+    None gives the default tolerance, a value below 1 is the tolerance itself, and a value >= 1 is the target number of
+    points N_target, which is converted to eps_max = (TARGET_POINTS_COEFFICIENT / N_target)^2.
+    """
+    if accuracy is None:
+        return DEFAULT_RELATIVE_TOLERANCE
+    if accuracy >= 1:
+        return (TARGET_POINTS_COEFFICIENT / accuracy) ** 2
+    return accuracy
+
+
 def _compress(
     xs: np.array,
     ys: np.array,
-    x_accuracy: float | None,
+    accuracy: float | None,
     jump_check: bool = True,
     jump_probability: float = JUMP_PROBABILITY,
 ) -> Coordinates:
@@ -122,7 +141,7 @@ def _compress(
     # A zero reference value (a CDF without probability mass before its last point) gives a zero tolerance: no section is
     # accepted, all steps are converted exactly. Inputs of 1 or 2 points have nothing to compress and are converted exactly.
     e_ref = _reference_expected_value(xs, ys)
-    epsilon_max = x_accuracy if x_accuracy is not None else DEFAULT_RELATIVE_TOLERANCE
+    epsilon_max = relative_tolerance(accuracy)
     return _compress_pwc_to_pwl(xs, ys, e_ref * epsilon_max, threshold)
 
 

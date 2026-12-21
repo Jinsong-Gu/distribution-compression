@@ -16,7 +16,14 @@ from distribution_compression_numba import (
     compress_cdf as compress_cdf_numba,
     compress_sample as compress_numba,
 )
-from distribution_compressor import _reference_expected_value, compress_cdf as compress_cdf_python, compress_sample as compress_python
+from distribution_compressor import (
+    DEFAULT_RELATIVE_TOLERANCE,
+    TARGET_POINTS_COEFFICIENT,
+    _reference_expected_value,
+    compress_cdf as compress_cdf_python,
+    compress_sample as compress_python,
+    relative_tolerance,
+)
 
 COLORS = {"Python": "#9467bd", "Numba": "#e377c2"}
 
@@ -135,7 +142,7 @@ class TestCompressors(TestCase):
     def setUpClass(cls):
         cls.sample = _generate_sample(cls.N_POINTS, cls.POISSON_LAMBDA, cls.SEVERITY_DED, cls.SEVERITY_LIMIT)
         cls.original_mean = float(np.mean(cls.sample))
-        cls.x_accuracy = cls.accuracy_from_target_wasserstein(cls.TARGET_WASSERSTEIN)
+        cls.accuracy = cls.accuracy_from_target_wasserstein(cls.TARGET_WASSERSTEIN)
         cls.results = {}
         cls.curves = {}
 
@@ -153,7 +160,7 @@ class TestCompressors(TestCase):
             f"  Compressor benchmark — {cls.N_POINTS:,} sample points"
             f", Poisson({cls.POISSON_LAMBDA}) x LogNormal(3,1) limited to {cls.SEVERITY_LIMIT:.0f}"
         )
-        print(f"  Original mean (E[X]) = {cls.original_mean:.6f}, eps = {cls.x_accuracy:.3e}")
+        print(f"  Original mean (E[X]) = {cls.original_mean:.6f}, eps = {cls.accuracy:.3e}")
         print(separator)
         print(header)
         print(separator)
@@ -225,10 +232,10 @@ class TestCompressors(TestCase):
 
     def _run(self, name: str, compress) -> Coordinates:
         # warm-up (jit compilation): a spread of the sample, since its first values are all equal (atom at 0)
-        compress(self.sample[:: self.N_POINTS // 1_000], x_accuracy=self.x_accuracy)
+        compress(self.sample[:: self.N_POINTS // 1_000], accuracy=self.accuracy)
 
         start = datetime.now()
-        result = compress(self.sample, x_accuracy=self.x_accuracy)
+        result = compress(self.sample, accuracy=self.accuracy)
         elapsed = (datetime.now() - start).total_seconds()
 
         _assert_valid_cdf(self, result)
@@ -244,7 +251,7 @@ class TestCompressors(TestCase):
         )
         self.curves[name] = result
         print(
-            f"{name}: eps={self.x_accuracy:.3e}, target W={self.TARGET_WASSERSTEIN * self.original_mean:.6f}, W={wasserstein:.6f}, N={result.x.size}"
+            f"{name}: eps={self.accuracy:.3e}, target W={self.TARGET_WASSERSTEIN * self.original_mean:.6f}, W={wasserstein:.6f}, N={result.x.size}"
         )
         return result
 
@@ -265,7 +272,7 @@ class TestCompressors(TestCase):
         self._check_accuracy("Numba")
 
         # the numba version gives the same points as the Python version
-        _assert_same_points(self, compress_python(self.sample, x_accuracy=self.x_accuracy), result)
+        _assert_same_points(self, compress_python(self.sample, accuracy=self.accuracy), result)
 
 
 class TestEpsilonSweep(TestCase):
@@ -288,14 +295,14 @@ class TestEpsilonSweep(TestCase):
 
     def _compress(self, compress, epsilon: float) -> tuple:
         """Returns (result, W / E[X], seconds)."""
-        x_accuracy = TestCompressors.accuracy_from_target_wasserstein(epsilon)
+        accuracy = TestCompressors.accuracy_from_target_wasserstein(epsilon)
         start = datetime.now()
-        result = compress(self.sample, x_accuracy=x_accuracy)
+        result = compress(self.sample, accuracy=accuracy)
         elapsed = (datetime.now() - start).total_seconds()
         return result, _wasserstein_area_exact(self.sample, result.x, result.y) / self.original_mean, elapsed
 
     def test_epsilon_sweep(self):
-        compress_numba(self.sample[:: self.N_POINTS // 1_000], x_accuracy=1e-5)  # warm-up (jit compilation)
+        compress_numba(self.sample[:: self.N_POINTS // 1_000], accuracy=1e-5)  # warm-up (jit compilation)
 
         rows = []
         for eps in self.EPSILONS:
@@ -326,16 +333,18 @@ class TestEpsilonSweep(TestCase):
 
 
 class TestOtherDistributions(TestCase):
-    """Produces the table "Number of support points ... for further test distributions" of the paper.
+    """Produces the table of the example "Further distributions" of the paper (Table 1).
 
-    Each distribution is sampled with a fixed seed, compressed at the relative tolerance EPSILON_MAX, and evaluated with
-    the exact Wasserstein distance W1 = integral |F_n - G| dx. The distance is reported relative to the reference value
-    E_ref[X] (Eq. 4 of the paper) which is multiplied by EPSILON_MAX inside the algorithm. The results are printed as a
-    table.
+    Each distribution is sampled with a fixed seed. The tolerance is prescribed by the target number of points N_target
+    (accuracy >= 1, converted to eps_max = (c / N_target)^2, Design choice 10 of the paper). The sample is compressed and
+    evaluated with the exact Wasserstein distance W1 = integral |F_n - G| dx, which is reported relative to the reference
+    value E_ref[X] (Eq. 4 of the paper). The table shows the effective number of points N and W for each target, and the
+    bound eps_max * N_target / 2 (relative to E_ref, the bound of Proposition 6 with N_target instead of N; it depends only
+    on N_target). The results are printed as a table and as LaTeX rows.
     """
 
     N_POINTS = 1_000_000
-    EPSILON_MAX = 1e-5
+    N_TARGETS = (1, 10, 100, 1000, 10000)
     SEED = 42
 
     # name, sampler(rng, n)
@@ -350,59 +359,76 @@ class TestOtherDistributions(TestCase):
     )
 
     @classmethod
-    def _evaluate(cls, sampler) -> dict:
+    def _evaluate(cls, sampler) -> list:
+        """One dict per target: the result and its quality, for the sample of one distribution."""
         rng = np.random.default_rng(cls.SEED)
         sample = np.sort(sampler(rng, cls.N_POINTS))
-
-        result = compress_python(sample, x_accuracy=cls.EPSILON_MAX)
 
         # reference value used by the algorithm to convert the relative to the absolute tolerance
         keep = np.concatenate([np.diff(sample) > 0, [True]])
         ys = (np.arange(1, sample.size + 1, dtype=np.float64) / sample.size)[keep]
         e_ref = _reference_expected_value(sample[keep], ys)
 
-        n_points = int(result.x.size)
-        wasserstein = _wasserstein_area_exact(sample, result.x, result.y)
-        return dict(
-            result=result,
-            sample=sample,
-            n_points=n_points,
-            e_ref=e_ref,
-            relative_wasserstein=wasserstein / e_ref,
-            bound=n_points / 2 * cls.EPSILON_MAX,
-            mean_error=abs(_mean(result) - float(np.mean(sample))) / e_ref,
-        )
+        rows = []
+        for n_target in cls.N_TARGETS:
+            result = compress_python(sample, accuracy=n_target)  # accuracy >= 1: target number of points
+            wasserstein = _wasserstein_area_exact(sample, result.x, result.y)
+            rows.append(
+                dict(
+                    n_target=n_target,
+                    result=result,
+                    sample=sample,
+                    n_points=int(result.x.size),
+                    e_ref=e_ref,
+                    relative_wasserstein=wasserstein / e_ref,
+                    mean_error=abs(_mean(result) - float(np.mean(sample))) / e_ref,
+                )
+            )
+        return rows
+
+    @staticmethod
+    def _bound(n_target: float, n_points: float | None = None) -> float:
+        """Bound of Proposition 6 relative to E_ref: N / 2 * eps_max, with N = N_target unless the effective N is given."""
+        return (n_points if n_points is not None else n_target) / 2 * relative_tolerance(n_target)
 
     def test_table_other_distributions(self):
-        rows = []
+        tables = {}
         for name, sampler in self.DISTRIBUTIONS:
             with self.subTest(distribution=name):
-                r = self._evaluate(sampler)
-                result = r["result"]
+                rows = tables[name] = self._evaluate(sampler)
+                for r in rows:
+                    _assert_valid_cdf(self, r["result"])
+                    self.assertGreater(r["e_ref"], 0.0)
+                    # the expected value is preserved to machine precision (relative to E_ref, as the mean of a normal sample is close to 0)
+                    self.assertLess(r["mean_error"], 1e-12)
+                    # a posteriori bound of the paper: W <= N / 2 * eps_max * E_ref, with the effective N
+                    self.assertLessEqual(r["relative_wasserstein"], self._bound(r["n_target"], r["n_points"]))
+                    # the numba version gives the same points
+                    _assert_same_points(self, r["result"], compress_numba(r["sample"], accuracy=r["n_target"]))
+                # a larger target gives more points and a smaller distance
+                n_points = [r["n_points"] for r in rows]
+                wasserstein = [r["relative_wasserstein"] for r in rows]
+                self.assertEqual(n_points, sorted(n_points))
+                self.assertTrue(all(a >= b for a, b in zip(wasserstein, wasserstein[1:])), wasserstein)
 
-                _assert_valid_cdf(self, result)
-                self.assertGreater(r["e_ref"], 0.0)
-                # the expected value is preserved to machine precision (relative to E_ref, as the mean of a normal sample is close to 0)
-                self.assertLess(r["mean_error"], 1e-12)
-                # a posteriori bound of the paper: W <= N / 2 * eps_max * E_ref
-                self.assertLessEqual(r["relative_wasserstein"], r["bound"])
-                self.assertLess(r["n_points"], self.N_POINTS // 100)
-                # the numba version gives the same points
-                _assert_same_points(self, result, compress_numba(r["sample"], x_accuracy=self.EPSILON_MAX))
-
-                rows.append((name, r["n_points"], r["relative_wasserstein"], r["bound"], r["mean_error"]))
-
-        name_width = max([len("Distribution")] + [len(row[0]) for row in rows])
-        header = f"{'Distribution':<{name_width}} | {'N':>6} {'W/E_ref':>11} {'Bound':>11} | {'Mean err/E_ref':>14}"
+        names = [name for name, _ in self.DISTRIBUTIONS]
+        top = f"{'':>9} {'':>10}" + "".join(f" | {name[:21]:^21}" for name in names)
+        header = f"{'N_target':>9} {'Bound':>10}" + "".join(f" | {'N':>8} {'W/E_ref':>12}" for _ in names)
         separator = "-" * len(header)
         print(f"\n\n{separator}")
-        print(f"  Other distributions — n = {self.N_POINTS:,}, eps_max = {self.EPSILON_MAX:g}, seed = {self.SEED}")
+        print(f"  Other distributions — n = {self.N_POINTS:,}, eps_max = (c / N_target)^2, seed = {self.SEED}")
         print(separator)
-        print(header)
+        print("\n".join([top, header, separator]))
+        for i, n_target in enumerate(self.N_TARGETS):
+            cells = "".join(f" | {tables[name][i]['n_points']:>8} {tables[name][i]['relative_wasserstein']:>12.3e}" for name in names)
+            print(f"{n_target:>9} {self._bound(n_target):>10.3e}{cells}")
         print(separator)
-        for name, n_points, relative_wasserstein, bound, mean_error in rows:
-            print(f"{name:<{name_width}} | {n_points:>6} {relative_wasserstein:>11.3e} {bound:>11.3e} | {mean_error:>14.1e}")
-        print(separator)
+        max_mean_error = max(r["mean_error"] for rows in tables.values() for r in rows)
+        print(f"  Largest mean error / E_ref: {max_mean_error:.1e}")
+        print("LaTeX rows (N_target, bound, then N and W for each distribution):")
+        for i, n_target in enumerate(self.N_TARGETS):
+            cells = "".join(f" & {tables[name][i]['n_points']} & \\num{{{tables[name][i]['relative_wasserstein']:.2e}}}" for name in names)
+            print(f"{n_target} & \\num{{{self._bound(n_target):.2e}}}{cells} \\\\")
 
 
 class TestReferenceValue(TestCase):
@@ -416,7 +442,7 @@ class TestReferenceValue(TestCase):
         for n in (1, 2, 1000):
             for compress in (compress_python, compress_numba):
                 with self.subTest(n=n, compress=compress.__module__):
-                    result = compress(np.zeros(n), x_accuracy=1e-5)
+                    result = compress(np.zeros(n), accuracy=1e-5)
                     np.testing.assert_array_equal(result.x, [0.0, 0.0])
                     np.testing.assert_array_equal(result.y, [0.0, 1.0])
 
@@ -432,7 +458,7 @@ class TestReferenceValue(TestCase):
         for value in (5.0, -3.0):
             for compress in (compress_python, compress_numba):
                 with self.subTest(value=value, compress=compress.__module__):
-                    result = compress(np.full(1000, value), x_accuracy=1e-5)
+                    result = compress(np.full(1000, value), accuracy=1e-5)
                     np.testing.assert_array_equal(result.x, [value, value])
                     np.testing.assert_array_equal(result.y, [0.0, 1.0])
 
@@ -452,7 +478,7 @@ class TestReferenceValue(TestCase):
             results = {}
             for compress in (compress_python, compress_numba):
                 with self.subTest(values=values, compress=compress.__module__):
-                    result = compress(sample, x_accuracy=1e-5)
+                    result = compress(sample, accuracy=1e-5)
                     results[compress.__module__] = result
                     self.assertGreaterEqual(result.x.size, 2)
                     _assert_valid_cdf(self, result)
@@ -567,7 +593,7 @@ class TestRepeatedPoints(TestCase):
 
     def _check_cdf(self, cdf: Coordinates, sample: np.ndarray, **kwargs):
         """Both implementations give the same valid compressed CDF for the input CDF."""
-        results = {name: compress_cdf(cdf, x_accuracy=self.EPSILON_MAX, **kwargs) for name, (_, compress_cdf) in self.COMPRESSORS.items()}
+        results = {name: compress_cdf(cdf, accuracy=self.EPSILON_MAX, **kwargs) for name, (_, compress_cdf) in self.COMPRESSORS.items()}
         for name, result in results.items():
             with self.subTest(compressor=name):
                 self._check_result(sample, result)
@@ -580,7 +606,7 @@ class TestRepeatedPoints(TestCase):
             results = {}
             for name, (compress_sample, _) in self.COMPRESSORS.items():
                 with self.subTest(compressor=name, atom_share=atom_share):
-                    results[name] = compress_sample(sample, x_accuracy=self.EPSILON_MAX)
+                    results[name] = compress_sample(sample, accuracy=self.EPSILON_MAX)
                     self._check_result(sample, results[name])
             _assert_same_points(self, results["Python"], results["Numba"])
 
@@ -592,7 +618,7 @@ class TestRepeatedPoints(TestCase):
             distinct = np.unique(sample)
             for name, (compress_sample, _) in self.COMPRESSORS.items():
                 with self.subTest(compressor=name, n_values=distinct.size):
-                    result = compress_sample(sample, x_accuracy=self.EPSILON_MAX)
+                    result = compress_sample(sample, accuracy=self.EPSILON_MAX)
                     _assert_valid_cdf(self, result)
                     self.assertAlmostEqual(_mean(result), float(np.mean(sample)), delta=1e-9 * float(np.mean(sample)))
                     self.assertLessEqual(result.x.size, 2 * distinct.size)
@@ -606,9 +632,9 @@ class TestRepeatedPoints(TestCase):
         collapsed = Coordinates(x=np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), y=np.array([0.05, 0.3, 0.4, 0.6, 0.7, 0.9, 1.0]))
         for name, (_, compress_cdf) in self.COMPRESSORS.items():
             with self.subTest(compressor=name):
-                with_ties = compress_cdf(Coordinates(x=x, y=y), x_accuracy=1e-1, jump_check=False)
+                with_ties = compress_cdf(Coordinates(x=x, y=y), accuracy=1e-1, jump_check=False)
                 _assert_valid_cdf(self, with_ties)
-                _assert_same_points(self, compress_cdf(collapsed, x_accuracy=1e-1, jump_check=False), with_ties)
+                _assert_same_points(self, compress_cdf(collapsed, accuracy=1e-1, jump_check=False), with_ties)
 
     def test_cdf_with_repeated_x_equals_the_collapsed_cdf_for_large_input(self):
         """A CDF with all points of a sample at atoms is the same as the CDF of the distinct values."""
@@ -620,8 +646,8 @@ class TestRepeatedPoints(TestCase):
             with self.subTest(compressor=name):
                 _assert_same_points(
                     self,
-                    compress_cdf(collapsed, x_accuracy=self.EPSILON_MAX, jump_check=False),
-                    compress_cdf(with_ties, x_accuracy=self.EPSILON_MAX, jump_check=False),
+                    compress_cdf(collapsed, accuracy=self.EPSILON_MAX, jump_check=False),
+                    compress_cdf(with_ties, accuracy=self.EPSILON_MAX, jump_check=False),
                 )
 
     def test_cdf_with_repeated_y_and_different_x(self):
@@ -646,7 +672,7 @@ class TestRepeatedPoints(TestCase):
         y = np.array([0.1, 0.1, 0.1, 0.5, 0.5, 0.8, 0.8, 1.0])
         for name, (_, compress_cdf) in self.COMPRESSORS.items():
             with self.subTest(compressor=name):
-                result = compress_cdf(Coordinates(x=x, y=y), x_accuracy=1e-1, jump_check=False)
+                result = compress_cdf(Coordinates(x=x, y=y), accuracy=1e-1, jump_check=False)
                 _assert_valid_cdf(self, result)
                 sample = np.repeat(x, np.round(np.diff(np.concatenate([[0.0], y])) * 10).astype(int))
                 self.assertAlmostEqual(_mean(result), float(np.mean(sample)), places=9)
@@ -670,7 +696,7 @@ class TestRepeatedPoints(TestCase):
         results = {}
         for name, (compress_sample, _) in self.COMPRESSORS.items():
             with self.subTest(compressor=name):
-                results[name] = compress_sample(sample, x_accuracy=self.EPSILON_MAX)
+                results[name] = compress_sample(sample, accuracy=self.EPSILON_MAX)
                 self._check_result(sample, results[name])
                 self.assertEqual(float(results[name].x[0]), 0.0)  # the atom at 0 is kept as the start of the CDF
         _assert_same_points(self, results["Python"], results["Numba"])
@@ -692,10 +718,10 @@ class TestLargeSampleNumba(TestCase):
 
     def test_numba(self):
         # warm-up (jit compilation) with a spread of the sample
-        compress_numba(self.sample[:: self.N_POINTS // 1_000], x_accuracy=self.EPSILON_MAX)
+        compress_numba(self.sample[:: self.N_POINTS // 1_000], accuracy=self.EPSILON_MAX)
 
         start = datetime.now()
-        result = compress_numba(self.sample, x_accuracy=self.EPSILON_MAX)
+        result = compress_numba(self.sample, accuracy=self.EPSILON_MAX)
         elapsed = (datetime.now() - start).total_seconds()
 
         _assert_valid_cdf(self, result)
