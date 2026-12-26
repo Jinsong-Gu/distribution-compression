@@ -14,7 +14,7 @@ import math
 
 import numpy as np
 
-from coordinates import Coordinates
+from .coordinates import Coordinates
 
 DEFAULT_RELATIVE_TOLERANCE: float = 1e-5
 

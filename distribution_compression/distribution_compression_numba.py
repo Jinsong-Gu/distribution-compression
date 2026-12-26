@@ -9,8 +9,8 @@ passes without temporary arrays: with numpy it would take more time than the com
 import numpy as np
 from numba import njit
 
-from coordinates import Coordinates
-from distribution_compressor import JUMP_PROBABILITY, REFERENCE_QUANTILE, _zero_distribution, jump_threshold, relative_tolerance
+from .coordinates import Coordinates
+from .distribution_compressor import JUMP_PROBABILITY, REFERENCE_QUANTILE, _zero_distribution, jump_threshold, relative_tolerance
 
 DEFAULT_RELATIVE_TOLERANCE: float = 1e-5
 
